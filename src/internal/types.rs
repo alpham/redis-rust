@@ -1,12 +1,12 @@
 use std::{
     any::Any,
     collections::{btree_map::Range, BTreeMap, VecDeque},
-    fmt::{Display, Formatter, Result as FmtResult, Write},
+    fmt::{Display, Formatter, Result as FmtResult},
     ops::{Bound, RangeBounds},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::internal::commands::CommandError;
+use crate::internal::{commands::CommandError, resp::Resp};
 
 pub trait DBValue: Sync + Send + Display {
     fn type_name(&self) -> &'static str;
@@ -187,22 +187,22 @@ impl StreamType {
 
     pub fn to_resp<'a>(
         entries_range: impl Iterator<Item = (&'a StreamId, &'a Vec<(String, String)>)>,
-    ) -> String {
-        let mut count = 0;
-        let mut body = String::new();
-
-        for (id, fields) in entries_range {
-            let id_str = id.to_string();
-            let _ = write!(body, "*2\r\n${}\r\n{}\r\n", id_str.len(), id_str);
-            let _ = write!(body, "*{}\r\n", fields.len() * 2);
-            for (name, value) in fields {
-                let _ = write!(body, "${}\r\n{}\r\n", name.len(), name);
-                let _ = write!(body, "${}\r\n{}\r\n", value.len(), value);
-            }
-            count += 1;
-        }
-
-        format!("*{}\r\n{}", count, body)
+    ) -> Resp {
+        Resp::Array(
+            entries_range
+                .map(|(id, fields)| {
+                    Resp::Array(vec![
+                        Resp::bulk(id.to_string()),
+                        Resp::Array(
+                            fields
+                                .iter()
+                                .flat_map(|(n, v)| [Resp::bulk(n), Resp::bulk(v)])
+                                .collect(),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
     }
 
     fn entries_bounds(
@@ -248,7 +248,7 @@ impl DBValue for StreamType {
 
     fn as_resp(&self) -> String {
         let range = self.entries_bounds((Bound::Included(StreamId::default()), Bound::Unbounded));
-        StreamType::to_resp(range)
+        StreamType::to_resp(range).encode()
     }
 }
 
@@ -286,15 +286,7 @@ impl DBValue for ListType {
 }
 
 impl ListType {
-    pub fn to_resp<'a>(entries_range: impl IntoIterator<Item = &'a String>) -> String {
-        let mut count = 0;
-        let mut body = String::new();
-
-        for entry in entries_range {
-            let _ = write!(body, "${}\r\n{}\r\n", entry.len(), entry);
-            count += 1;
-        }
-
-        format!("*{}\r\n{}", count, body)
+    pub fn to_resp<'a>(entries_range: impl IntoIterator<Item = &'a String>) -> Resp {
+        Resp::Array(entries_range.into_iter().map(Resp::bulk).collect())
     }
 }

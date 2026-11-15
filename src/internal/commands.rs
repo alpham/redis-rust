@@ -1,21 +1,24 @@
 use std::{
     cmp::max,
     collections::HashMap,
-    error::Error,
-    fmt::{Display, Formatter},
     future::Future,
     pin::Pin,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
-use crate::internal::server_info;
-use crate::internal::storage::{with_storage, DBEntry, STREAM_ADDED};
 use crate::internal::{
     parser::Command,
+    resp::Resp,
     types::{StreamId, StreamType},
 };
+use crate::internal::{
+    parser::_wrong_args,
+    storage::{with_storage, DBEntry, STREAM_ADDED},
+};
 use crate::internal::{server::ServerMetadata, types::ListType};
+use crate::internal::{server::ServerRole, server_info};
+use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
@@ -23,36 +26,19 @@ use tokio::{
     time::timeout,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum CommandError {
+    #[error("unknown command '{0}'")]
     CommandNotFound(String),
+    #[error("{0}")]
     InvalidArgument(String),
+    #[error("{0}")]
     StorageError(String),
-    _ErrorWhileExecution(String),
-}
-
-impl Error for CommandError {}
-
-impl Display for CommandError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CommandError::CommandNotFound(cmd) => write!(f, "Command not found: {}", cmd),
-            CommandError::InvalidArgument(msg) => write!(f, "Invalid arguments: {}", msg),
-            CommandError::StorageError(msg) => write!(f, "Storage error: {}", msg),
-            CommandError::_ErrorWhileExecution(msg) => {
-                write!(f, "Error while executing the command: {}", msg)
-            }
-        }
-    }
 }
 
 impl CommandError {
     fn as_resp(&self) -> String {
-        match self {
-            CommandError::InvalidArgument(st) => format!("-ERR {}\r\n", st),
-            CommandError::StorageError(st) => format!("-ERR {}\r\n", st),
-            _ => "Error".to_string(),
-        }
+        Resp::error(self.to_string()).encode()
     }
 }
 
@@ -157,7 +143,10 @@ pub async fn run_command(
         .ok_or_else(|| CommandError::CommandNotFound(command.cmd.clone()))
     {
         Ok(function) => function(stream, command, server_metadata).await,
-        Err(_) => eprintln!("Cannot find function with name \"{}\"", command.cmd),
+        Err(e) => {
+            eprintln!("Cannot find function with name \"{}\"", command.cmd);
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+        }
     }
 }
 
@@ -182,7 +171,7 @@ async fn _replconf(
     _command: Command,
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let res = "+OK\r\n".to_string();
+    let res = Resp::simple("OK").encode();
     let mut stream = stream.write().await;
     let _ = stream.write_all(res.as_bytes()).await;
     let _ = stream.flush().await;
@@ -232,14 +221,17 @@ async fn ping(
     server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let metadata = server_metadata.read().await;
-    if metadata.role == 0 {
-        let res = "+PONG\r\n";
-        _write_stream_and_flush(&stream, res).await;
-    } else if metadata.role == 1 {
-        let command_size = command.raw_cmd.len() as u64;
-        metadata
-            .master_repl_offset
-            .fetch_add(command_size, Ordering::SeqCst);
+    match metadata.role {
+        ServerRole::Primary => {
+            let res = Resp::simple("PONG").encode();
+            _write_stream_and_flush(&stream, res.as_str()).await;
+        }
+        ServerRole::Replica => {
+            let command_size = command.raw_cmd.len() as u64;
+            metadata
+                .master_repl_offset
+                .fetch_add(command_size, Ordering::SeqCst);
+        }
     }
 }
 
@@ -262,7 +254,7 @@ async fn wait(
     let target = metadata.master_repl_offset.load(Ordering::SeqCst);
 
     if target == 0 {
-        let res = format!(":{}\r\n", metadata.broadcast.receiver_count());
+        let res = Resp::from(metadata.broadcast.receiver_count()).encode();
         _write_stream_and_flush(&stream, res.as_str()).await;
     } else {
         // Broadcast REPLCONF GETACK * to all replicas
@@ -288,7 +280,7 @@ async fn wait(
                 _ = &mut timeout => break c,
             }
         };
-        let res = format!(":{}\r\n", count);
+        let res = Resp::from(count).encode();
         _write_stream_and_flush(&stream, res.as_str()).await;
     }
 }
@@ -298,12 +290,8 @@ async fn echo(
     command: Command,
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let args = command.args;
-    let echo_arg = match args.first() {
-        Some(val) => val,
-        None => "",
-    };
-    let res = format!("${}\r\n{}\r\n", echo_arg.len(), echo_arg);
+    let echo_arg = command.arg(0).unwrap_or("");
+    let res = Resp::bulk(echo_arg).encode();
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
 
@@ -313,20 +301,24 @@ async fn set(
     server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let metadata = server_metadata.read().await;
-    let args = command.args;
-    let key = args.first().unwrap();
-    match args
-        .get(1)
-        .ok_or_else(|| CommandError::InvalidArgument("Missing arguments".to_string()))
-    {
+    let args = &command.args;
+    let key = match command.arg(0) {
+        Ok(k) => k,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
+    match command.arg(1) {
         Ok(value) => {
             let mut db_entry = DBEntry::from_string(value);
-            if args.len() > 2 && args[2].to_lowercase() == "px" {
+            if command.arg(2).unwrap_or("").to_lowercase() == "px" {
                 let _ = db_entry.set_ttl(args.get(3));
             }
             set_inner(key, db_entry);
-            if metadata.role == 0 {
-                _write_stream_and_flush(&stream, "+OK\r\n").await;
+            if matches!(metadata.role, ServerRole::Primary) {
+                let res = Resp::simple("OK").encode();
+                _write_stream_and_flush(&stream, res.as_str()).await;
             }
             let command_size = command.raw_cmd.len() as u64;
             _sync_replicas(command.raw_cmd, &metadata.broadcast).await;
@@ -335,7 +327,9 @@ async fn set(
                 .master_repl_offset
                 .fetch_add(command_size, Ordering::SeqCst);
         }
-        Err(_) => eprintln!("Error setting a value"),
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+        }
     }
 }
 
@@ -439,8 +433,9 @@ fn stream_to_resp(
         return Ok(None);
     }
 
-    let body = StreamType::to_resp(range);
-    Ok(Some(format!("*2\r\n${}\r\n{}\r\n{}", key.len(), key, body)))
+    Ok(Some(
+        Resp::Array(vec![Resp::bulk(key), StreamType::to_resp(range)]).encode(),
+    ))
 }
 
 fn xread_once(pairs: &[(String, StreamId)]) -> Result<Option<String>, CommandError> {
@@ -460,7 +455,9 @@ fn xread_once(pairs: &[(String, StreamId)]) -> Result<Option<String>, CommandErr
         if res.is_empty() {
             return Ok(None);
         }
-        Ok(Some(format!("*{}\r\n{}", res.len(), res.join(""))))
+        Ok(Some(
+            Resp::Array(res.into_iter().map(Resp::bulk).collect()).encode(),
+        ))
     })
 }
 
@@ -485,7 +482,7 @@ async fn xread_run(command: &Command) -> Result<String, CommandError> {
         },
     };
 
-    Ok(found.unwrap_or_else(|| "*-1\r\n".to_string()))
+    Ok(found.unwrap_or_else(|| Resp::NullArray.encode()))
 }
 async fn xread(
     stream: Arc<RwLock<TcpStream>>,
@@ -512,12 +509,10 @@ async fn xrange(
 }
 
 fn xrange_inner(command: Command) -> Result<String, CommandError> {
-    let args = command.args;
-
     // Create the stream
-    let key = args.first().ok_or_else(|| _wrong_args("xrange"))?;
-    let start = args.get(1).ok_or_else(|| _wrong_args("xrange"))?;
-    let end = args.get(2).ok_or_else(|| _wrong_args("xrange"))?;
+    let key = command.arg(0)?;
+    let start = command.arg(1)?;
+    let end = command.arg(2)?;
     with_storage(|storage| {
         let entry = storage.get(key).ok_or_else(|| _missing_entry("xrange"))?;
 
@@ -529,7 +524,7 @@ fn xrange_inner(command: Command) -> Result<String, CommandError> {
         let start_stream = if start == "-" {
             StreamId { millis: 0, seq: 0 }
         } else {
-            StreamId::try_from(start.as_str())?
+            StreamId::try_from(start)?
         };
 
         let end_stream = if end == "+" {
@@ -538,11 +533,11 @@ fn xrange_inner(command: Command) -> Result<String, CommandError> {
                 seq: u64::MAX,
             }
         } else {
-            StreamId::try_from(end.as_str())?
+            StreamId::try_from(end)?
         };
         let range = stream.entries_range(start_stream, end_stream);
 
-        Ok(StreamType::to_resp(range))
+        Ok(StreamType::to_resp(range).encode())
     })
 }
 
@@ -552,10 +547,7 @@ async fn xadd(
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let res = match xadd_inner(command) {
-        Ok(id) => {
-            let s = id.to_string();
-            format!("${}\r\n{}\r\n", s.len(), s)
-        }
+        Ok(id) => Resp::bulk(id.to_string()).encode(),
         Err(e) => e.as_resp(),
     };
 
@@ -563,19 +555,17 @@ async fn xadd(
 }
 
 fn xadd_inner(command: Command) -> Result<StreamId, CommandError> {
-    let args = command.args;
-
     // Create the stream
-    let key = args.first().ok_or_else(|| _wrong_args("xadd"))?;
-    let stream_id_str = args.get(1).ok_or_else(|| _wrong_args("xadd"))?;
-    let rest = args.get(2..).unwrap_or(&[]);
+    let key = command.arg(0)?;
+    let stream_id_str = command.arg(1)?;
+    let rest = command.args.get(2..).unwrap_or(&[]);
     if rest.is_empty() {
         return Err(_wrong_args("xadd"));
     }
 
     let stream_id = with_storage(|storage| {
         let entry = storage
-            .entry(key.clone())
+            .entry(key.to_string())
             .or_insert_with(|| DBEntry::from_stream(StreamType::default()));
         let stream = entry
             .value_mut()?
@@ -605,10 +595,7 @@ async fn rpush(
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let res = match xpush_inner(command, false, false) {
-        Ok(length) => {
-            let s = length.to_string();
-            format!(":{}\r\n", s)
-        }
+        Ok(length) => Resp::from(length).encode(),
         Err(e) => e.as_resp(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
@@ -620,10 +607,7 @@ async fn lpush(
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let res = match xpush_inner(command, true, false) {
-        Ok(length) => {
-            let s = length.to_string();
-            format!(":{}\r\n", s)
-        }
+        Ok(length) => Resp::from(length).encode(),
         Err(e) => e.as_resp(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
@@ -635,10 +619,7 @@ async fn llen(
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let res = match xpush_inner(command, true, true) {
-        Ok(length) => {
-            let s = length.to_string();
-            format!(":{}\r\n", s)
-        }
+        Ok(length) => Resp::from(length).encode(),
         Err(e) => e.as_resp(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
@@ -648,14 +629,13 @@ fn xpush_inner(
     command: Command,
     insert_to_left: bool,
     query_only: bool,
-) -> Result<String, CommandError> {
-    let args = command.args;
+) -> Result<usize, CommandError> {
     let cmd = command.cmd.as_str();
-    let key = args.first().ok_or_else(|| _wrong_args(cmd))?;
+    let key = command.arg(0)?;
 
     let list_len = with_storage(|storage| {
         let entry = storage
-            .entry(key.clone())
+            .entry(key.to_string())
             .or_insert_with(|| DBEntry::from_list(ListType::default()));
         let list = entry
             .value_mut()?
@@ -663,7 +643,7 @@ fn xpush_inner(
             .downcast_mut::<ListType>()
             .ok_or_else(_wrong_type)?;
         if !query_only {
-            let values = args.get(1..).unwrap_or(&[]).to_owned();
+            let values = command.args.get(1..).unwrap_or(&[]).to_owned();
             if values.is_empty() {
                 return Err(_wrong_args(cmd));
             }
@@ -680,7 +660,7 @@ fn xpush_inner(
         Ok(list.entries.len())
     })?;
 
-    Ok(list_len.to_string())
+    Ok(list_len)
 }
 
 async fn lpop(
@@ -691,12 +671,9 @@ async fn lpop(
     let res = match xpop_inner(command, true) {
         Ok(result) => {
             if result.len() == 1 {
-                match result.first() {
-                    Some(res_1) => format!("{}\r\n", res_1).to_string(),
-                    None => "$0\r\n".to_string(),
-                }
+                result.first().unwrap().encode()
             } else {
-                format!("*{}\r\n{}\r\n", result.len(), result.join("\r\n")).to_string()
+                Resp::Array(result).encode()
             }
         }
         Err(e) => e.as_resp(),
@@ -704,19 +681,17 @@ async fn lpop(
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
 
-fn xpop_inner(command: Command, from_left: bool) -> Result<Vec<String>, CommandError> {
-    let args = command.args;
-    let cmd = command.cmd.as_str();
-    let key = args.first().ok_or_else(|| _wrong_args(cmd))?;
-    let num_pop = args
-        .get(1)
-        .unwrap_or(&"1".to_string())
+fn xpop_inner(command: Command, from_left: bool) -> Result<Vec<Resp>, CommandError> {
+    let key = command.arg(0)?;
+    let num_pop = command
+        .arg(1)
+        .unwrap_or("1")
         .parse::<i32>()
         .map_err(|_| _not_an_integer())?;
 
     let pop_item = with_storage(|storage| {
         let entry = storage
-            .entry(key.clone())
+            .entry(key.to_string())
             .or_insert_with(|| DBEntry::from_list(ListType::default()));
         let list = entry
             .value_mut()?
@@ -724,7 +699,7 @@ fn xpop_inner(command: Command, from_left: bool) -> Result<Vec<String>, CommandE
             .downcast_mut::<ListType>()
             .ok_or_else(_wrong_type)?;
 
-        let mut result: Vec<String> = Vec::new();
+        let mut result: Vec<Resp> = Vec::new();
 
         for _ in 0..num_pop {
             let item = if from_left {
@@ -736,7 +711,7 @@ fn xpop_inner(command: Command, from_left: bool) -> Result<Vec<String>, CommandE
                     CommandError::StorageError("cannot find eleemnts to pop".to_string())
                 })?
             };
-            result.push(format!("${}\r\n{}", item.len(), item).to_string())
+            result.push(Resp::bulk(item))
         }
 
         Ok(result)
@@ -758,14 +733,13 @@ async fn lrange(
 }
 
 fn lrange_inner(command: Command) -> Result<String, CommandError> {
-    let args = command.args;
-    let key = args.first().ok_or_else(|| _wrong_args("lrange"))?;
-    let start = args.get(1).ok_or_else(|| _wrong_args("lrange"))?;
-    let end = args.get(2).ok_or_else(|| _wrong_args("lrange"))?;
+    let key = command.arg(0)?;
+    let start = command.arg(1)?;
+    let end = command.arg(2)?;
     with_storage(|storage| {
-        let empty_arr = "*0\r\n".to_string();
+        let empty_arr = Resp::Array(vec![]).encode();
         let entry = storage
-            .entry(key.clone())
+            .entry(key.to_string())
             .or_insert_with(|| DBEntry::from_list(ListType::default()));
         let list = entry
             .value()?
@@ -792,9 +766,7 @@ fn lrange_inner(command: Command) -> Result<String, CommandError> {
         if range_end >= list.entries.len() {
             range_end = list.entries.len() - 1;
         }
-        Ok(ListType::to_resp(
-            list.entries.range(range_start..=range_end),
-        ))
+        Ok(ListType::to_resp(list.entries.range(range_start..=range_end)).encode())
     })
 }
 
@@ -803,8 +775,13 @@ async fn get(
     command: Command,
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let args = command.args;
-    let key = args.first().unwrap();
+    let key = match command.arg(0) {
+        Ok(k) => k,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
     let res = get_inner(key);
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -812,7 +789,7 @@ async fn get(
 fn get_inner(key: &str) -> String {
     with_storage(|storage| match storage.get(key) {
         Some(val) => format_result(val),
-        None => "$-1\r\n".to_string(),
+        None => Resp::NullBulk.encode(),
     })
 }
 
@@ -821,16 +798,21 @@ async fn type_fn(
     command: Command,
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let args = command.args;
-    let key = args.first().unwrap();
+    let key = match command.arg(0) {
+        Ok(k) => k,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
     let res = type_fn_inner(key);
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
 
 fn type_fn_inner(key: &str) -> String {
     with_storage(|storage| match storage.get(key) {
-        Some(entry) => format!("+{}\r\n", entry.value().unwrap().type_name()),
-        None => "+none\r\n".to_string(),
+        Some(entry) => Resp::simple(entry.value().unwrap().type_name()).encode(),
+        None => Resp::simple("none").encode(),
     })
 }
 
@@ -839,8 +821,13 @@ async fn info(
     command: Command,
     server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let args = command.args;
-    let info_section = args.first().unwrap();
+    let info_section = match command.arg(0) {
+        Ok(i) => i,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
     let metadata = server_metadata.read().await;
     if info_section == "replication" {
         match server_info::get_server_info(&metadata) {
@@ -864,13 +851,7 @@ async fn keys(
 }
 
 fn keys_inner() -> String {
-    with_storage(|storage| {
-        let mut res = format!("*{}\r\n", storage.len());
-        for key in storage.keys() {
-            res.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
-        }
-        res
-    })
+    with_storage(|storage| Resp::Array(storage.keys().map(Resp::bulk).collect()).encode())
 }
 
 async fn incr(
@@ -878,10 +859,15 @@ async fn incr(
     command: Command,
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
-    let args = command.args;
-    let key = args.first().unwrap();
-    let res = match incr_inner(key.as_str()) {
-        Ok(value) => format!(":{}\r\n", value),
+    let key = match command.arg(0) {
+        Ok(k) => k,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
+    let res = match incr_inner(key) {
+        Ok(value) => Resp::Integer(value).encode(),
         Err(e) => e.as_resp(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
@@ -915,29 +901,36 @@ async fn config(
     server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let metadata = server_metadata.read().await;
-    let operation = command.args.first().unwrap();
+    let operation = match command.arg(0) {
+        Ok(o) => o,
+        Err(e) => {
+            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            return;
+        }
+    };
     if operation.to_lowercase() == "get" {
-        let config_name = command.args.get(1).unwrap();
+        let config_name = match command.arg(1) {
+            Ok(c) => c,
+            Err(e) => {
+                _write_stream_and_flush(&stream, &e.as_resp()).await;
+                return;
+            }
+        };
         let config_val = match config_name.to_lowercase().as_str() {
             "dir" => metadata.dir.to_string_lossy().to_string(),
             "dbfilename" => metadata.dbfilename.clone(),
             _ => String::new(),
         };
-        let res = format!(
-            "*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
-            config_name.len(),
-            config_name,
-            config_val.len(),
-            config_val
-        );
+        let response_vec = vec![config_name.to_string(), config_val];
+        let res = Resp::Array(response_vec.into_iter().map(Resp::bulk).collect()).encode();
         _write_stream_and_flush(&stream, res.as_str()).await;
     }
 }
 
 fn format_result(value: &DBEntry) -> String {
     match value.value() {
-        Ok(v) => format!("${}\r\n{}\r\n", v.len(), v),
-        Err(_) => "$-1\r\n".to_string(),
+        Ok(v) => Resp::bulk(v.to_string()).encode(),
+        Err(_) => Resp::NullBulk.encode(),
     }
 }
 
@@ -951,10 +944,6 @@ pub(crate) async fn _write_stream_and_flush(stream: &Arc<RwLock<TcpStream>>, res
         .flush()
         .await
         .map_err(|e| format!("Error while flushing the stream: {}", e));
-}
-
-fn _wrong_args(cmd: &str) -> CommandError {
-    CommandError::InvalidArgument(format!("wrong number of arguments for '{}' command", cmd))
 }
 
 fn _wrong_type() -> CommandError {

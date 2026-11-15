@@ -1,6 +1,7 @@
 use crate::internal::{commands, parser, rdb};
 use std::{
     error::Error,
+    fmt::{Display, Formatter, Result as FmtResult},
     io::{Error as IOError, ErrorKind},
     path::PathBuf,
     sync::{
@@ -17,8 +18,23 @@ use tokio::{
 };
 
 #[derive(Debug)]
+pub enum ServerRole {
+    Primary,
+    Replica,
+}
+
+impl Display for ServerRole {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            ServerRole::Primary => write!(f, "master"),
+            ServerRole::Replica => write!(f, "slave"),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct ServerMetadata {
-    pub role: u8,
+    pub role: ServerRole,
     pub master_replid: String,
     pub master_repl_offset: AtomicU64,
     pub replica_offsets: Vec<Arc<AtomicU64>>,
@@ -60,21 +76,15 @@ pub async fn start_server(
         master_replid: get_master_replid(),
         master_repl_offset: get_master_repl_offset(),
         role: match replicaof {
-            Some(_) => 1,
-            None => 0,
+            Some(_) => ServerRole::Replica,
+            None => ServerRole::Primary,
         },
         // The `0` here is to get the sender only, we don't need the receiver here.
         broadcast: broadcast::channel(16).0,
         replica_offsets: Vec::new(),
         ack_notify: Arc::new(Notify::new()),
-        dir: match dir {
-            Some(d) => d,
-            None => PathBuf::new(),
-        },
-        dbfilename: match dbfilename {
-            Some(db) => db,
-            None => "".to_string(),
-        },
+        dir: dir.unwrap_or_default(),
+        dbfilename: dbfilename.unwrap_or_default(),
     }));
 
     // Configuring the replica.
