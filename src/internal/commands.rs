@@ -9,12 +9,10 @@ use std::{
 
 use crate::internal::{
     parser::Command,
-    resp::Resp,
-    types::{StreamId, StreamType},
-};
-use crate::internal::{
     parser::_wrong_args,
-    storage::{with_storage, DBEntry, STREAM_ADDED},
+    resp::Resp,
+    storage::{with_storage, DBEntry, LIST_WAITERS, STREAM_ADDED},
+    types::{StreamId, StreamType},
 };
 use crate::internal::{server::ServerMetadata, types::ListType};
 use crate::internal::{server::ServerRole, server_info};
@@ -22,7 +20,7 @@ use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
-    sync::{broadcast, RwLock},
+    sync::{broadcast, oneshot, RwLock},
     time::timeout,
 };
 
@@ -37,8 +35,8 @@ pub enum CommandError {
 }
 
 impl CommandError {
-    fn as_resp(&self) -> String {
-        Resp::error(self.to_string()).encode()
+    fn as_resp(&self) -> Resp {
+        Resp::error(self.to_string())
     }
 }
 
@@ -80,48 +78,50 @@ macro_rules! register_commands {
 
 lazy_static! {
     pub static ref MASTER_REPLICA_COMMANDS: CommandsReg = register_commands! {
+        blpop => blpop,
         config => config,
         echo => echo,
         get => get,
+        incr => incr,
         info => info,
         keys => keys,
+        llen => llen,
+        lpop => lpop,
+        lpush => lpush,
+        lrange => lrange,
         ping => ping,
         replconf => replconf,
+        rpush => rpush,
         set => set,
         type_fn => type_fn,
         xadd => xadd,
         xrange => xrange,
         xread => xread,
-        rpush => rpush,
-        lpush => lpush,
-        llen => llen,
-        lrange => lrange,
-        lpop => lpop,
-        incr => incr,
     };
 }
 
 lazy_static! {
     pub static ref COMMANDS_REGISTRY: CommandsReg = register_commands! {
+        blpop => blpop,
         config => config,
         echo => echo,
         get => get,
+        incr => incr,
         info => info,
         keys=> keys,
+        llen => llen,
+        lpop => lpop,
+        lpush => lpush,
+        lrange => lrange,
         ping => ping,
         replconf => replconf,
+        rpush => rpush,
         set => set,
         type_fn => type_fn,
         wait => wait,
         xadd => xadd,
         xrange => xrange,
         xread => xread,
-        rpush => rpush,
-        lpush => lpush,
-        lrange => lrange,
-        llen => llen,
-        lpop => lpop,
-        incr => incr,
     };
 }
 
@@ -145,7 +145,7 @@ pub async fn run_command(
         Ok(function) => function(stream, command, server_metadata).await,
         Err(e) => {
             eprintln!("Cannot find function with name \"{}\"", command.cmd);
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
         }
     }
 }
@@ -305,7 +305,7 @@ async fn set(
     let key = match command.arg(0) {
         Ok(k) => k,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
@@ -328,7 +328,7 @@ async fn set(
                 .fetch_add(command_size, Ordering::SeqCst);
         }
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
         }
     }
 }
@@ -422,7 +422,7 @@ fn stream_to_resp(
     entry: &DBEntry,
     key: &str,
     after: StreamId,
-) -> Result<Option<String>, CommandError> {
+) -> Result<Option<Resp>, CommandError> {
     let stream = entry
         .value()?
         .as_any()
@@ -433,12 +433,13 @@ fn stream_to_resp(
         return Ok(None);
     }
 
-    Ok(Some(
-        Resp::Array(vec![Resp::bulk(key), StreamType::to_resp(range)]).encode(),
-    ))
+    Ok(Some(Resp::Array(vec![
+        Resp::bulk(key),
+        StreamType::to_resp(range),
+    ])))
 }
 
-fn xread_once(pairs: &[(String, StreamId)]) -> Result<Option<String>, CommandError> {
+fn xread_once(pairs: &[(String, StreamId)]) -> Result<Option<Resp>, CommandError> {
     with_storage(|storage| {
         let mut res = Vec::new();
 
@@ -455,13 +456,12 @@ fn xread_once(pairs: &[(String, StreamId)]) -> Result<Option<String>, CommandErr
         if res.is_empty() {
             return Ok(None);
         }
-        Ok(Some(
-            Resp::Array(res.into_iter().map(Resp::bulk).collect()).encode(),
-        ))
+
+        Ok(Some(Resp::Array(res)))
     })
 }
 
-async fn poll_until_data(pairs: &[(String, StreamId)]) -> Result<String, CommandError> {
+async fn poll_until_data(pairs: &[(String, StreamId)]) -> Result<Resp, CommandError> {
     loop {
         let notified = STREAM_ADDED.notified();
         if let Some(resp) = xread_once(pairs)? {
@@ -470,7 +470,7 @@ async fn poll_until_data(pairs: &[(String, StreamId)]) -> Result<String, Command
         notified.await;
     }
 }
-async fn xread_run(command: &Command) -> Result<String, CommandError> {
+async fn xread_run(command: &Command) -> Result<Resp, CommandError> {
     let request = parse_xread(command)?;
 
     let found = match request.blocking {
@@ -482,7 +482,7 @@ async fn xread_run(command: &Command) -> Result<String, CommandError> {
         },
     };
 
-    Ok(found.unwrap_or_else(|| Resp::NullArray.encode()))
+    Ok(found.unwrap_or(Resp::NullArray))
 }
 async fn xread(
     stream: Arc<RwLock<TcpStream>>,
@@ -493,7 +493,7 @@ async fn xread(
         Ok(resp) => resp,
         Err(e) => e.as_resp(),
     };
-    _write_stream_and_flush(&stream, res.as_str()).await;
+    _write_stream_and_flush(&stream, res.encode().as_str()).await;
 }
 
 async fn xrange(
@@ -503,7 +503,7 @@ async fn xrange(
 ) {
     let res = match xrange_inner(command) {
         Ok(stream_entity) => stream_entity,
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -548,7 +548,7 @@ async fn xadd(
 ) {
     let res = match xadd_inner(command) {
         Ok(id) => Resp::bulk(id.to_string()).encode(),
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
 
     _write_stream_and_flush(&stream, res.as_str()).await;
@@ -596,7 +596,7 @@ async fn rpush(
 ) {
     let res = match xpush_inner(command, false, false) {
         Ok(length) => Resp::from(length).encode(),
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -608,7 +608,7 @@ async fn lpush(
 ) {
     let res = match xpush_inner(command, true, false) {
         Ok(length) => Resp::from(length).encode(),
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -620,7 +620,7 @@ async fn llen(
 ) {
     let res = match xpush_inner(command, true, true) {
         Ok(length) => Resp::from(length).encode(),
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -657,10 +657,88 @@ fn xpush_inner(
                 list.entries.insert(index, value);
             }
         }
-        Ok(list.entries.len())
+        let len = list.entries.len();
+        if !query_only {
+            serve_blocked_clients(key, list)
+        }
+        Ok(len)
     })?;
 
     Ok(list_len)
+}
+
+fn serve_blocked_clients(key: &str, list: &mut ListType) {
+    let mut waiters = LIST_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(queue) = waiters.get_mut(key) else {
+        return;
+    };
+
+    while let Some(tx) = queue.pop_front() {
+        let Some(value) = list.entries.pop_front() else {
+            queue.push_front(tx);
+            break;
+        };
+        if let Err(value) = tx.send(value) {
+            list.entries.push_front(value);
+        }
+    }
+    if queue.is_empty() {
+        waiters.remove(key);
+    }
+}
+
+enum BlpopStart {
+    Ready(String),
+    Wait(oneshot::Receiver<String>),
+}
+
+async fn blpop(
+    stream: Arc<RwLock<TcpStream>>,
+    command: Command,
+    _server_metadata: &Arc<RwLock<ServerMetadata>>,
+) {
+    let res = match blpop_run(&command).await {
+        Ok(resp) => resp.encode(),
+        Err(e) => e.as_resp().encode(),
+    };
+
+    _write_stream_and_flush(&stream, &res).await;
+}
+
+async fn blpop_run(command: &Command) -> Result<Resp, CommandError> {
+    let key = command.arg(0)?;
+    let _timeout: f64 = command.arg(1)?.parse().map_err(|_| {
+        CommandError::InvalidArgument("timeout is not a float or out of range".to_string())
+    })?;
+
+    let start = with_storage(|storage| -> Result<BlpopStart, CommandError> {
+        if let Some(entry) = storage.get_mut(key) {
+            let list = entry
+                .value_mut()?
+                .as_any_mut()
+                .downcast_mut::<ListType>()
+                .ok_or_else(_wrong_type)?;
+            if let Some(value) = list.entries.pop_front() {
+                return Ok(BlpopStart::Ready(value));
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        LIST_WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_default()
+            .push_back(tx);
+        Ok(BlpopStart::Wait(rx))
+    })?;
+    let value = match start {
+        BlpopStart::Ready(value) => value,
+        BlpopStart::Wait(rx) => rx
+            .await
+            .map_err(|_| CommandError::StorageError("blocked client was abondoned".to_string()))?,
+    };
+    Ok(Resp::Array(vec![Resp::bulk(key), Resp::bulk(value)]))
 }
 
 async fn lpop(
@@ -676,7 +754,7 @@ async fn lpop(
                 Resp::Array(result).encode()
             }
         }
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -726,18 +804,18 @@ async fn lrange(
     _server_metadata: &Arc<RwLock<ServerMetadata>>,
 ) {
     let res = match lrange_inner(command) {
-        Ok(resp) => resp,
-        Err(e) => e.as_resp(),
+        Ok(resp) => resp.encode(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
 
-fn lrange_inner(command: Command) -> Result<String, CommandError> {
+fn lrange_inner(command: Command) -> Result<Resp, CommandError> {
     let key = command.arg(0)?;
     let start = command.arg(1)?;
     let end = command.arg(2)?;
     with_storage(|storage| {
-        let empty_arr = Resp::Array(vec![]).encode();
+        let empty_arr = Resp::Array(vec![]);
         let entry = storage
             .entry(key.to_string())
             .or_insert_with(|| DBEntry::from_list(ListType::default()));
@@ -766,7 +844,9 @@ fn lrange_inner(command: Command) -> Result<String, CommandError> {
         if range_end >= list.entries.len() {
             range_end = list.entries.len() - 1;
         }
-        Ok(ListType::to_resp(list.entries.range(range_start..=range_end)).encode())
+        Ok(ListType::to_resp(
+            list.entries.range(range_start..=range_end),
+        ))
     })
 }
 
@@ -778,7 +858,7 @@ async fn get(
     let key = match command.arg(0) {
         Ok(k) => k,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
@@ -801,7 +881,7 @@ async fn type_fn(
     let key = match command.arg(0) {
         Ok(k) => k,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
@@ -824,7 +904,7 @@ async fn info(
     let info_section = match command.arg(0) {
         Ok(i) => i,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
@@ -862,13 +942,13 @@ async fn incr(
     let key = match command.arg(0) {
         Ok(k) => k,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
     let res = match incr_inner(key) {
         Ok(value) => Resp::Integer(value).encode(),
-        Err(e) => e.as_resp(),
+        Err(e) => e.as_resp().encode(),
     };
     _write_stream_and_flush(&stream, res.as_str()).await;
 }
@@ -904,7 +984,7 @@ async fn config(
     let operation = match command.arg(0) {
         Ok(o) => o,
         Err(e) => {
-            _write_stream_and_flush(&stream, &e.as_resp()).await;
+            _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
             return;
         }
     };
@@ -912,7 +992,7 @@ async fn config(
         let config_name = match command.arg(1) {
             Ok(c) => c,
             Err(e) => {
-                _write_stream_and_flush(&stream, &e.as_resp()).await;
+                _write_stream_and_flush(&stream, &e.as_resp().encode()).await;
                 return;
             }
         };

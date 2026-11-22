@@ -1,15 +1,15 @@
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use crate::internal::{
     commands::CommandError::StorageError,
     types::{DBValue, ListType, StreamType},
 };
 use core::str;
-use std::sync::Mutex;
 use std::{
     collections::HashMap,
     time::{Duration, SystemTime},
 };
+use std::{collections::VecDeque, sync::Mutex};
 
 use super::commands::CommandError;
 
@@ -17,6 +17,7 @@ lazy_static! {
     pub static ref STORAGE: Mutex<HashMap<String, DBEntry>> = Mutex::new(HashMap::new());
     /// Signalled after any stream gains a new entry. Blocked XREAD clients wait on this.
     pub static ref STREAM_ADDED: Notify = Notify::new();
+    pub static ref LIST_WAITERS: Mutex<HashMap<String, VecDeque<oneshot::Sender<String>>>> = Mutex::new(HashMap::new());
 }
 
 pub fn with_storage<R>(f: impl FnOnce(&mut HashMap<String, DBEntry>) -> R) -> R {
