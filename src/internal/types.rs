@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     collections::{btree_map::Range, BTreeMap, VecDeque},
     fmt::{Display, Formatter, Result as FmtResult},
     ops::{Bound, RangeBounds},
@@ -8,34 +7,69 @@ use std::{
 
 use crate::internal::{commands::CommandError, resp::Resp};
 
-pub trait DBValue: Sync + Send + Display {
-    fn type_name(&self) -> &'static str;
-    fn len(&self) -> usize;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn as_any(&self) -> &dyn Any;
-    #[allow(unused)]
-    fn as_resp(&self) -> String;
+#[derive(Debug)]
+pub enum Value {
+    Str(String),
+    List(ListType),
+    Stream(StreamType),
 }
 
-impl DBValue for String {
-    fn len(&self) -> usize {
-        self.len()
+impl Display for Value {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Value::Str(s) => s.fmt(f),
+            Value::List(l) => l.fmt(f),
+            Value::Stream(st) => st.fmt(f),
+        }
+    }
+}
+
+fn wrong_type() -> CommandError {
+    CommandError::WrongType("Operation against a key holding the wrong kind of value".to_string())
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Str(_) => "string",
+            Value::List(_) => "list",
+            Value::Stream(_) => "stream",
+        }
     }
 
-    fn type_name(&self) -> &'static str {
-        "string"
+    pub fn as_string_mut(&mut self) -> Result<&mut String, CommandError> {
+        let Value::Str(str) = self else {
+            return Err(wrong_type());
+        };
+        Ok(str)
     }
 
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+    pub fn as_list(&self) -> Result<&ListType, CommandError> {
+        let Value::List(list) = self else {
+            return Err(wrong_type());
+        };
+        Ok(list)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    pub fn as_list_mut(&mut self) -> Result<&mut ListType, CommandError> {
+        let Value::List(list) = self else {
+            return Err(wrong_type());
+        };
+        Ok(list)
     }
 
-    fn as_resp(&self) -> String {
-        todo!()
+    pub fn as_stream(&self) -> Result<&StreamType, CommandError> {
+        let Value::Stream(stream) = self else {
+            return Err(wrong_type());
+        };
+        Ok(stream)
+    }
+
+    pub fn as_stream_mut(&mut self) -> Result<&mut StreamType, CommandError> {
+        let Value::Stream(stream) = self else {
+            return Err(wrong_type());
+        };
+        Ok(stream)
     }
 }
 
@@ -229,29 +263,6 @@ impl StreamType {
     }
 }
 
-impl DBValue for StreamType {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn type_name(&self) -> &'static str {
-        "stream"
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_resp(&self) -> String {
-        let range = self.entries_bounds((Bound::Included(StreamId::default()), Bound::Unbounded));
-        StreamType::to_resp(range).encode()
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct ListType {
     pub entries: VecDeque<String>,
@@ -260,28 +271,6 @@ pub struct ListType {
 impl Display for ListType {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{} entries", self.entries.len())
-    }
-}
-
-impl DBValue for ListType {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn type_name(&self) -> &'static str {
-        "list"
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_resp(&self) -> String {
-        todo!()
     }
 }
 

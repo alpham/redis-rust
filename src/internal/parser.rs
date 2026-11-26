@@ -88,12 +88,12 @@ fn parse_command(buf: &[u8], cursor: usize) -> Result<Option<(Command, usize)>, 
 impl Command {
     pub fn arg(&self, index: usize) -> Result<&str, CommandError> {
         let cmd = self.cmd.as_str();
-        let res = self.args.get(index).ok_or_else(|| _wrong_args(cmd))?;
+        let res = self.args.get(index).ok_or_else(|| wrong_args(cmd))?;
         Ok(res)
     }
 }
 
-pub fn _wrong_args(cmd: &str) -> CommandError {
+pub fn wrong_args(cmd: &str) -> CommandError {
     CommandError::InvalidArgument(format!(
         "wrong number of arguments for '{}' command",
         cmd.to_lowercase()

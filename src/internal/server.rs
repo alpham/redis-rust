@@ -1,4 +1,7 @@
-use crate::internal::{commands, parser, rdb};
+use crate::internal::{
+    commands::{self, Origin},
+    parser, rdb,
+};
 use std::{
     error::Error,
     fmt::{Display, Formatter, Result as FmtResult},
@@ -17,7 +20,7 @@ use tokio::{
     sync::{broadcast, Notify, RwLock},
 };
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ServerRole {
     Primary,
     Replica,
@@ -98,7 +101,7 @@ pub async fn start_server(
         let cloned_metadata = Arc::clone(&metadata);
         let stream = Arc::new(RwLock::new(stream));
         tokio::spawn(async move {
-            handle_client(stream, &cloned_metadata, None).await;
+            handle_client(stream, &cloned_metadata, Origin::Client).await;
         });
     }
     Ok(())
@@ -120,12 +123,7 @@ async fn configure_replica(replicaof: &Option<Replicaof>, metadata: &Arc<RwLock<
             let cloned_metadata = Arc::clone(metadata);
 
             tokio::spawn(async move {
-                handle_client(
-                    stream,
-                    &cloned_metadata,
-                    Some(&commands::MASTER_REPLICA_COMMANDS),
-                )
-                .await;
+                handle_client(stream, &cloned_metadata, Origin::Master).await;
             });
         }
     }
@@ -175,10 +173,13 @@ async fn consume_rdb_file(stream: &mut TcpStream) -> Result<(), String> {
 async fn handle_client(
     stream: Arc<RwLock<TcpStream>>,
     server_metadata: &Arc<RwLock<ServerMetadata>>,
-    command_registry: Option<&commands::CommandsReg>,
+    origin: Origin,
 ) {
     let mut buf = [0u8; 255];
-    let command_reg = command_registry.unwrap_or(&commands::COMMANDS_REGISTRY);
+    let command_reg = match origin {
+        Origin::Client => &*commands::COMMANDS_REGISTRY,
+        Origin::Master => &*commands::MASTER_REPLICA_COMMANDS,
+    };
     let mut is_psync = false;
     let mut tx = TxState::default();
     loop {
@@ -233,9 +234,10 @@ async fn handle_client(
                             for queued_command in queued {
                                 commands::run_command(
                                     Arc::clone(&stream),
-                                    queued_command,
+                                    &queued_command,
                                     server_metadata,
                                     command_reg,
+                                    origin,
                                 )
                                 .await;
                             }
@@ -248,9 +250,10 @@ async fn handle_client(
                             let stream_clone = Arc::clone(&stream);
                             commands::run_command(
                                 stream_clone,
-                                command,
+                                &command,
                                 server_metadata,
                                 command_reg,
+                                origin,
                             )
                             .await
                         }

@@ -2,7 +2,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::internal::{
     commands::CommandError::StorageError,
-    types::{DBValue, ListType, StreamType},
+    types::{ListType, StreamType, Value},
 };
 use core::str;
 use std::{
@@ -26,7 +26,7 @@ pub fn with_storage<R>(f: impl FnOnce(&mut HashMap<String, DBEntry>) -> R) -> R 
 }
 
 pub struct DBEntry {
-    item: Box<dyn DBValue>,
+    item: Value,
     metadata: DBEntryMetadata,
 }
 
@@ -34,36 +34,36 @@ impl DBEntry {
     pub fn from_string(value: &str) -> Self {
         // TODO: add check for `px` parameter
         DBEntry {
-            item: Box::new(value.to_string()),
+            item: Value::Str(value.to_string()),
             metadata: DBEntryMetadata { expire_at: None },
         }
     }
 
     pub fn from_list(value: ListType) -> Self {
         DBEntry {
-            item: Box::new(value),
+            item: Value::List(value),
             metadata: DBEntryMetadata { expire_at: None },
         }
     }
 
     pub fn from_stream(value: StreamType) -> Self {
         DBEntry {
-            item: Box::new(value),
+            item: Value::Stream(value),
             metadata: DBEntryMetadata { expire_at: None },
         }
     }
 
-    pub fn value(&self) -> Result<&dyn DBValue, CommandError> {
+    pub fn value(&self) -> Result<&Value, CommandError> {
         if self.still_valid() {
-            return Ok(self.item.as_ref());
+            return Ok(&self.item);
         }
 
         Err(StorageError("Value has expired".to_string()))
     }
 
-    pub fn value_mut(&mut self) -> Result<&mut dyn DBValue, CommandError> {
+    pub fn value_mut(&mut self) -> Result<&mut Value, CommandError> {
         if self.still_valid() {
-            return Ok(self.item.as_mut());
+            return Ok(&mut self.item);
         }
 
         Err(StorageError("Value has expired".to_string()))

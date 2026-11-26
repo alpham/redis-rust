@@ -3,11 +3,11 @@ use std::fmt::Write;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resp {
     Simple(String),   // +OK\r\n
-    Error(String),    // -Err msg\r\n
+    Error(String),    // -msg\r\n
     Integer(i64),     // :3\r\n
     Bulk(String),     // $3\r\nfoo\r\n
     NullBulk,         // $-1\r\n
-    Array(Vec<Resp>), // *\r\n<items...>
+    Array(Vec<Resp>), // *<len>\r\n<items...>
     NullArray,        // *-1\r\n
 }
 
@@ -34,7 +34,7 @@ impl Resp {
                 let _ = write!(out, "+{s}\r\n");
             }
             Resp::Error(msg) => {
-                let _ = write!(out, "-ERR {msg}\r\n");
+                let _ = write!(out, "-{msg}\r\n");
             }
             Resp::Integer(n) => {
                 let _ = write!(out, ":{n}\r\n");
