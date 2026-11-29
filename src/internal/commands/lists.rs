@@ -6,7 +6,7 @@ use crate::internal::{
     storage::{with_storage, DBEntry, LIST_WAITERS},
     types::ListType,
 };
-use std::{cmp::max, sync::Arc};
+use std::{cmp::max, sync::Arc, time::Duration};
 use tokio::sync::{oneshot, RwLock};
 enum BlpopStart {
     Ready(String),
@@ -128,11 +128,19 @@ fn lpop_inner(command: &Command, position: End) -> Result<Resp, CommandError> {
         Ok(result.into_iter().next().unwrap_or(Resp::NullBulk))
     })
 }
+
 async fn blpop_run(command: &Command) -> Result<Resp, CommandError> {
     let key = command.arg(0)?;
-    let _timeout: f64 = command.arg(1)?.parse().map_err(|_| {
+    let timeout_seconds: f64 = command.arg(1)?.parse().map_err(|_| {
         CommandError::InvalidArgument("timeout is not a float or out of range".to_string())
     })?;
+
+    let timeout_duration = if timeout_seconds == 0.0 {
+        Duration::MAX
+    } else {
+        Duration::try_from_secs_f64(timeout_seconds)
+            .map_err(|_| CommandError::InvalidArgument("invalid timeout value".to_string()))?
+    };
 
     let start = with_storage(|storage| -> Result<BlpopStart, CommandError> {
         if let Some(entry) = storage.get_mut(key) {
@@ -155,13 +163,16 @@ async fn blpop_run(command: &Command) -> Result<Resp, CommandError> {
         Ok(BlpopStart::Wait(rx))
     })?;
 
-    let value = match start {
-        BlpopStart::Ready(value) => value,
-        BlpopStart::Wait(rx) => rx
-            .await
-            .map_err(|_| CommandError::StorageError("blocked client was abondoned".to_string()))?,
-    };
-    Ok(Resp::Array(vec![Resp::bulk(key), Resp::bulk(value)]))
+    match start {
+        BlpopStart::Ready(result) => Ok(Resp::Array(vec![Resp::bulk(key), Resp::bulk(result)])),
+        BlpopStart::Wait(rx) => match tokio::time::timeout(timeout_duration, rx).await {
+            Ok(Ok(result)) => Ok(Resp::Array(vec![Resp::bulk(key), Resp::bulk(result)])),
+            Ok(Err(_)) => Err(CommandError::StorageError(
+                "blocked client was abondoned".to_string(),
+            )),
+            Err(_) => Ok(Resp::NullArray),
+        },
+    }
 }
 
 pub(super) async fn lpop(
