@@ -79,10 +79,12 @@ pub(super) async fn type_fn(
 }
 
 fn type_fn_inner(key: &str) -> Resp {
-    with_storage(|storage| match storage.get(key) {
-        Some(entry) => Resp::simple(entry.value().unwrap().type_name()),
-        None => Resp::simple("none"),
-    })
+    with_storage(
+        |storage| match storage.get(key).and_then(|e| e.value().ok()) {
+            Some(res) => Resp::simple(res.type_name()),
+            None => Resp::simple("none"),
+        },
+    )
 }
 
 pub(super) async fn keys(

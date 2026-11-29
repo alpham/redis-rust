@@ -246,7 +246,14 @@ async fn handle_client(
             Ok(0) => break,
             Ok(length) => {
                 drop(locked_stream);
-                let commands = parser::parse_request(&buf[..length]).unwrap();
+                let commands = match parser::parse_request(&buf[..length]) {
+                    Ok(commands) => commands,
+                    Err(e) => {
+                        let reply = resp::Resp::error(format!("ERR Protocol error: {}", e));
+                        commands::_write_stream_and_flush(&stream, &reply.encode()).await;
+                        break; // which keyword exits the `loop`?
+                    }
+                };
                 for command in commands {
                     if command.cmd.eq_ignore_ascii_case("psync") {
                         is_psync = true;
