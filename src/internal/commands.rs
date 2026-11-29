@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -30,6 +30,8 @@ pub enum CommandError {
     #[error("ERR {0}")]
     InvalidArgument(String),
     #[error("ERR {0}")]
+    InvalidCommand(String),
+    #[error("ERR {0}")]
     StorageError(String),
     #[error("WRONGTYPE {0}")]
     WrongType(String),
@@ -55,19 +57,13 @@ pub struct CommandsReg {
     commands: HashMap<&'static str, CommandFn>,
 }
 
-impl PartialEq for CommandsReg {
-    fn eq(&self, other: &Self) -> bool {
-        self.commands.keys().eq(other.commands.keys())
-    }
-}
-
 macro_rules! register_commands {
-    ($($name:ident => $func:ident),* $(,)?) => {
+    ($($name:literal => $func:ident),* $(,)?) => {
         {
             let mut m: CommandsReg = CommandsReg::default();
             $(
                 m.commands.insert(
-                    stringify!($name),
+                    $name,
                     Arc::new(move |command, metadata| Box::pin($func(&command, metadata)))
                 );
             )*
@@ -76,54 +72,30 @@ macro_rules! register_commands {
     };
 }
 
-lazy_static! {
-    pub static ref MASTER_REPLICA_COMMANDS: CommandsReg = register_commands! {
-        blpop => blpop,
-        config => config,
-        echo => echo,
-        get => get,
-        incr => incr,
-        info => info,
-        keys => keys,
-        llen => llen,
-        lpop => lpop,
-        lpush => lpush,
-        lrange => lrange,
-        ping => ping,
-        replconf => replconf,
-        rpush => rpush,
-        set => set,
-        type_fn => type_fn,
-        xadd => xadd,
-        xrange => xrange,
-        xread => xread,
-    };
-}
-
-lazy_static! {
-    pub static ref COMMANDS_REGISTRY: CommandsReg = register_commands! {
-        blpop => blpop,
-        config => config,
-        echo => echo,
-        get => get,
-        incr => incr,
-        info => info,
-        keys=> keys,
-        llen => llen,
-        lpop => lpop,
-        lpush => lpush,
-        lrange => lrange,
-        ping => ping,
-        replconf => replconf,
-        rpush => rpush,
-        set => set,
-        type_fn => type_fn,
-        wait => wait,
-        xadd => xadd,
-        xrange => xrange,
-        xread => xread,
-    };
-}
+static COMMANDS_REGISTRY: LazyLock<CommandsReg> = LazyLock::new(|| {
+    register_commands! {
+        "blpop" => blpop,
+        "config" => config,
+        "echo" => echo,
+        "get" => get,
+        "incr" => incr,
+        "info" => info,
+        "keys" => keys,
+        "llen" => llen,
+        "lpop" => lpop,
+        "lpush" => lpush,
+        "lrange" => lrange,
+        "ping" => ping,
+        "replconf" => replconf,
+        "rpush" => rpush,
+        "set" => set,
+        "type" => type_fn,
+        "wait" => wait,
+        "xadd" => xadd,
+        "xrange" => xrange,
+        "xread" => xread,
+    }
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -131,19 +103,25 @@ pub enum Origin {
     Master,
 }
 
+pub async fn execute(command: &Command, server_metadata: &Arc<RwLock<ServerMetadata>>) -> Resp {
+    let lowered = command.cmd.to_lowercase();
+    match COMMANDS_REGISTRY.commands.get(lowered.as_str()) {
+        Some(function) => function(command, server_metadata)
+            .await
+            .unwrap_or_else(|e| e.as_resp()),
+        None => {
+            eprintln!("unknown command {:?}", command.cmd);
+            CommandError::CommandNotFound(command.cmd.clone()).as_resp()
+        }
+    }
+}
 pub async fn run_command(
     stream: Arc<RwLock<TcpStream>>,
     command: &Command,
     server_metadata: &Arc<RwLock<ServerMetadata>>,
-    command_reg: &CommandsReg,
     origin: Origin,
 ) {
     let lowered = command.cmd.to_lowercase();
-    let cmd_key = if lowered == "type" {
-        "type_fn"
-    } else {
-        lowered.as_str()
-    };
 
     let is_getack = lowered == "replconf"
         && command
@@ -152,16 +130,7 @@ pub async fn run_command(
             .is_some_and(|sub| sub.eq_ignore_ascii_case("getack"));
     let should_reply = origin == Origin::Client || is_getack;
 
-    let reply = match command_reg.commands.get(cmd_key) {
-        Some(function) => function(command, server_metadata)
-            .await
-            .unwrap_or_else(|e| e.as_resp()),
-        None => {
-            eprintln!("unknown command {:?}", command.cmd);
-            CommandError::CommandNotFound(command.cmd.clone()).as_resp()
-        }
-    };
-
+    let reply = execute(command, server_metadata).await;
     if origin == Origin::Master {
         let metadata = server_metadata.read().await;
         let command_size = command.raw_cmd.len() as u64;
@@ -701,7 +670,10 @@ fn xpop_inner(command: &Command, position: End) -> Result<Resp, CommandError> {
     let key = command.arg(0)?;
     let mut num_pop_provided = true;
     let num_pop = match command.arg(1) {
-        Ok(str_arg) => str_arg.parse::<usize>().map_err(|_| _not_an_integer())?,
+        Ok(str_arg) => {
+            let n = str_arg.parse::<i64>().map_err(|_| _not_an_integer())?;
+            usize::try_from(n).map_err(|_| not_positive())?
+        }
         Err(_) => {
             num_pop_provided = false;
             1
@@ -915,5 +887,9 @@ fn _missing_entry(cmd: &str) -> CommandError {
 }
 
 fn _not_an_integer() -> CommandError {
+    CommandError::InvalidArgument("value is not an integer or out of range".to_string())
+}
+
+fn not_positive() -> CommandError {
     CommandError::InvalidArgument("value is out of range, must be positive".to_string())
 }

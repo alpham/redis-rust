@@ -7,18 +7,19 @@ use crate::internal::{
 use core::str;
 use std::{
     collections::HashMap,
+    sync::LazyLock,
     time::{Duration, SystemTime},
 };
 use std::{collections::VecDeque, sync::Mutex};
 
 use super::commands::CommandError;
 
-lazy_static! {
-    pub static ref STORAGE: Mutex<HashMap<String, DBEntry>> = Mutex::new(HashMap::new());
-    /// Signalled after any stream gains a new entry. Blocked XREAD clients wait on this.
-    pub static ref STREAM_ADDED: Notify = Notify::new();
-    pub static ref LIST_WAITERS: Mutex<HashMap<String, VecDeque<oneshot::Sender<String>>>> = Mutex::new(HashMap::new());
-}
+pub static STORAGE: LazyLock<Mutex<HashMap<String, DBEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Signalled after any stream gains a new entry. Blocked XREAD clients wait on this.
+pub static STREAM_ADDED: LazyLock<Notify> = LazyLock::new(Notify::new);
+pub static LIST_WAITERS: LazyLock<Mutex<HashMap<String, VecDeque<oneshot::Sender<String>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn with_storage<R>(f: impl FnOnce(&mut HashMap<String, DBEntry>) -> R) -> R {
     let mut storage = STORAGE.lock().unwrap_or_else(|e| e.into_inner());

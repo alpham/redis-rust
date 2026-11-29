@@ -1,5 +1,3 @@
-#[macro_use]
-extern crate lazy_static;
 mod internal;
 
 use crate::internal::{cli, server};

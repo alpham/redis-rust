@@ -1,6 +1,6 @@
 use crate::internal::{
-    commands::{self, Origin},
-    parser, rdb,
+    commands::{self, run_command, Origin},
+    parser, rdb, resp,
 };
 use std::{
     error::Error,
@@ -53,6 +53,68 @@ pub struct ServerMetadata {
 struct TxState {
     in_multi: bool,
     queue: Vec<parser::Command>,
+}
+
+enum TxOutcome {
+    Reply(resp::Resp),
+    Run(parser::Command),
+}
+
+impl TxState {
+    async fn handle(
+        &mut self,
+        command: parser::Command,
+        server_metadata: &Arc<RwLock<ServerMetadata>>,
+    ) -> TxOutcome {
+        let name = command.cmd.to_lowercase();
+        match name.as_str() {
+            "multi" => {
+                let reply = if self.in_multi {
+                    resp::Resp::error(
+                        commands::CommandError::InvalidCommand(
+                            "MULTI calls can not be nested".to_string(),
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    self.in_multi = true;
+                    resp::Resp::simple("OK")
+                };
+                TxOutcome::Reply(reply)
+            }
+            "discard" => {
+                let reply = if self.in_multi {
+                    self.in_multi = false;
+                    self.queue.clear();
+                    resp::Resp::simple("OK")
+                } else {
+                    resp::Resp::error(
+                        commands::CommandError::InvalidCommand("DISCARD without MULTI".to_string())
+                            .to_string(),
+                    )
+                };
+                TxOutcome::Reply(reply)
+            }
+            "exec" if !self.in_multi => TxOutcome::Reply(resp::Resp::error(
+                commands::CommandError::InvalidCommand("EXEC without MULTI".to_string())
+                    .to_string(),
+            )),
+            "exec" => {
+                self.in_multi = false;
+                let queued = std::mem::take(&mut self.queue);
+                let mut replies = Vec::new();
+                for queued_command in queued {
+                    replies.push(commands::execute(&queued_command, server_metadata).await);
+                }
+                TxOutcome::Reply(resp::Resp::Array(replies))
+            }
+            _ if self.in_multi => {
+                self.queue.push(command);
+                TxOutcome::Reply(resp::Resp::simple("QUEUED"))
+            }
+            _ => TxOutcome::Run(command),
+        }
+    }
 }
 
 fn get_master_replid() -> String {
@@ -176,10 +238,6 @@ async fn handle_client(
     origin: Origin,
 ) {
     let mut buf = [0u8; 255];
-    let command_reg = match origin {
-        Origin::Client => &*commands::COMMANDS_REGISTRY,
-        Origin::Master => &*commands::MASTER_REPLICA_COMMANDS,
-    };
     let mut is_psync = false;
     let mut tx = TxState::default();
     loop {
@@ -190,72 +248,17 @@ async fn handle_client(
                 drop(locked_stream);
                 let commands = parser::parse_request(&buf[..length]).unwrap();
                 for command in commands {
-                    let name = command.cmd.to_lowercase();
-
-                    match name.as_str() {
-                        "psync" => {
-                            is_psync = true;
-                            break;
+                    if command.cmd.eq_ignore_ascii_case("psync") {
+                        is_psync = true;
+                        break;
+                    }
+                    match tx.handle(command, server_metadata).await {
+                        TxOutcome::Reply(reply) => {
+                            commands::_write_stream_and_flush(&stream, &reply.encode()).await
                         }
-                        "multi" => {
-                            let reply = if tx.in_multi {
-                                "-Err MULTI calls can not be nested\r\n"
-                            } else {
-                                tx.in_multi = true;
-                                "+OK\r\n"
-                            };
-                            commands::_write_stream_and_flush(&stream, reply).await;
-                        }
-                        "discard" => {
-                            let reply = if tx.in_multi {
-                                tx.in_multi = false;
-                                tx.queue.clear();
-                                "+OK\r\n"
-                            } else {
-                                "-ERR DISCARD without MULTI\r\n"
-                            };
-                            commands::_write_stream_and_flush(&stream, reply).await;
-                        }
-                        "exec" if !tx.in_multi => {
-                            commands::_write_stream_and_flush(
-                                &stream,
-                                "-ERR EXEC without MULTI\r\n",
-                            )
-                            .await;
-                        }
-                        "exec" => {
-                            tx.in_multi = false;
-                            let queued = std::mem::take(&mut tx.queue);
-                            commands::_write_stream_and_flush(
-                                &stream,
-                                &format!("*{}\r\n", queued.len()),
-                            )
-                            .await;
-                            for queued_command in queued {
-                                commands::run_command(
-                                    Arc::clone(&stream),
-                                    &queued_command,
-                                    server_metadata,
-                                    command_reg,
-                                    origin,
-                                )
-                                .await;
-                            }
-                        }
-                        _ if tx.in_multi => {
-                            tx.queue.push(command);
-                            commands::_write_stream_and_flush(&stream, "+QUEUED\r\n").await;
-                        }
-                        _ => {
-                            let stream_clone = Arc::clone(&stream);
-                            commands::run_command(
-                                stream_clone,
-                                &command,
-                                server_metadata,
-                                command_reg,
-                                origin,
-                            )
-                            .await
+                        TxOutcome::Run(command) => {
+                            run_command(Arc::clone(&stream), &command, server_metadata, origin)
+                                .await
                         }
                     }
                 }
@@ -357,7 +360,7 @@ async fn psync(mut stream: TcpStream, server_metadata: &Arc<RwLock<ServerMetadat
         let mut buf = [0u8; 256];
         loop {
             match reader.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => continue,
                 Ok(n) => {
                     if let Ok(commands) = parser::parse_request(&buf[..n]) {
                         for cmd in commands {
