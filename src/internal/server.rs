@@ -243,7 +243,7 @@ async fn handle_client(
     loop {
         let mut locked_stream = stream.write().await;
         match locked_stream.read(&mut buf).await {
-            Ok(0) => continue,
+            Ok(0) => break,
             Ok(length) => {
                 drop(locked_stream);
                 let commands = parser::parse_request(&buf[..length]).unwrap();
@@ -360,7 +360,7 @@ async fn psync(mut stream: TcpStream, server_metadata: &Arc<RwLock<ServerMetadat
         let mut buf = [0u8; 256];
         loop {
             match reader.read(&mut buf).await {
-                Ok(0) => continue,
+                Ok(0) => break,
                 Ok(n) => {
                     if let Ok(commands) = parser::parse_request(&buf[..n]) {
                         for cmd in commands {
