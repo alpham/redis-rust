@@ -1,5 +1,6 @@
 mod admin;
 mod lists;
+mod pubsub;
 mod replication;
 mod streams;
 mod strings;
@@ -12,7 +13,7 @@ use std::{
 };
 
 use crate::internal::{
-    commands::{admin::*, lists::*, replication::*, streams::*, strings::*},
+    commands::{admin::*, lists::*, pubsub::*, replication::*, streams::*, strings::*},
     parser::Command,
     resp::Resp,
     server::ServerMetadata,
@@ -87,6 +88,7 @@ static COMMANDS_REGISTRY: LazyLock<CommandsReg> = LazyLock::new(|| {
         "replconf" => replconf,
         "rpush" => rpush,
         "set" => set,
+        "subscribe" => subscribe,
         "type" => type_fn,
         "wait" => wait,
         "xadd" => xadd,
